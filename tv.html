@@ -1,0 +1,242 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Clinic Rotation TV</title>
+<!--
+  Clinic Rotation: TV screen for signage players (Appspace and others).
+  Written in older-style JavaScript so older built-in browsers can run it.
+  Checks for updates every few seconds. Uses the same config.js as index.html.
+-->
+<style>
+*{box-sizing:border-box}
+html,body{margin:0;padding:0;background:#101418;color:#f2f2f2}
+body{font-family:"Segoe UI",Roboto,Helvetica,Arial,sans-serif;line-height:1.35}
+.wrap{padding:24px 32px}
+.top{overflow:hidden;margin-bottom:16px}
+.top h1{float:left;font-size:30px;margin:0;font-weight:600}
+.clock{float:right;font-size:24px;color:#cfd6dd;margin-top:4px}
+table.layout{width:100%;border-collapse:collapse;table-layout:fixed}
+table.layout td{vertical-align:top;padding:0}
+td.left{width:66%;padding-right:24px}
+.next{background:#F2C94C;border-radius:10px;padding:18px 22px;margin-bottom:12px;overflow:hidden}
+.next .side{float:left}
+.next .side.r{float:right;text-align:right}
+.next .l{font-size:18px;color:#4A3500}
+.next .n{font-size:44px;font-weight:600;color:#2B1F00}
+.card{background:#1a2027;border:1px solid #2a323b;border-radius:12px;padding:8px 16px;margin-bottom:12px}
+.card h2{font-size:20px;color:#cfd6dd;margin:8px 0 4px;font-weight:600}
+.row{font-size:26px;padding:12px 4px;border-bottom:1px solid #2a323b}
+.row.last{border-bottom:0}
+.row.sm{font-size:22px}
+.num{display:inline-block;width:52px;color:#8d99a6;font-weight:600}
+.chip{display:inline-block;font-size:17px;padding:4px 12px;margin-left:8px;border-radius:999px;background:#2a323b;color:#e5e9ee;vertical-align:middle;white-space:nowrap}
+.chip.req{background:#352f6b;color:#ddd8ff}
+.chip.busy{background:#1d3550;color:#cfe2f7}
+.chip.bad{background:#5A1E1E;color:#FFC9C9}
+.muted{color:#8d99a6;font-size:20px;padding:12px 4px}
+.qr{background:#fff;border-radius:14px;padding:16px;text-align:center;color:#111}
+.qr img{width:100%;max-width:280px;height:auto;image-rendering:pixelated}
+.qr .t1{font-size:20px;font-weight:600;margin-top:6px}
+.qr .t2{font-size:16px}
+.qr .url{font-size:13px;word-wrap:break-word}
+.status{margin-top:10px;font-size:15px;color:#8d99a6}
+.dot{display:inline-block;width:10px;height:10px;border-radius:5px;background:#3fb27f;margin-right:8px;vertical-align:middle}
+.status.warn{color:#ffd98a}
+.status.warn .dot{background:#F2C94C}
+.msg{max-width:640px;margin:80px auto;text-align:center;font-size:24px}
+.msg .small{font-size:16px;color:#8d99a6;margin-top:10px}
+</style>
+<script src="config.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/qrcode-generator/1.4.4/qrcode.min.js"></script>
+</head>
+<body>
+<div id="app"><div class="msg">Loading…</div></div>
+<script>
+(function(){
+  var POLL_SECONDS = 5;          /* how often to check for changes */
+  var RELOAD_HOURS = 3;          /* full page refresh to stay fresh all day */
+
+  var CFG = window.ROTATION_CONFIG || {};
+  var URL_BASE = String(CFG.SUPABASE_URL || '').replace(/\/+$/, '');
+  var KEY = String(CFG.SUPABASE_ANON_KEY || '');
+
+  var S = null;            /* last good data: {settings, classes, students} */
+  var lastOk = null;       /* Date of last good update */
+  var lastErr = null;
+  var pageStart = new Date().getTime();
+
+  function esc(s){
+    if(s === null || s === undefined) s = '';
+    return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;');
+  }
+  function pad(n){ return n < 10 ? '0' + n : '' + n; }
+  function fmtTime(d, secs){
+    var h = d.getHours(), m = d.getMinutes(), ap = h >= 12 ? 'PM' : 'AM';
+    h = h % 12; if(h === 0) h = 12;
+    return h + ':' + pad(m) + (secs ? ':' + pad(d.getSeconds()) : '') + ' ' + ap;
+  }
+  /* Reads database timestamps like 2026-12-01T17:22:33.123456+00:00, which some old browsers can't parse */
+  function parseTs(t){
+    var m = /^(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2}):(\d{2})(?:\.(\d+))?(Z|[+-]\d{2}:?\d{2})?$/.exec(String(t || ''));
+    if(!m) return NaN;
+    var ms = Date.UTC(+m[1], +m[2] - 1, +m[3], +m[4], +m[5], +m[6], m[7] ? +(m[7] + '00').slice(0,3) : 0);
+    if(m[8] && m[8] !== 'Z'){
+      var z = m[8].replace(':',''), sign = z.charAt(0) === '-' ? -1 : 1;
+      ms -= sign * (parseInt(z.substr(1,2),10) * 60 + parseInt(z.substr(3,2),10)) * 60000;
+    }
+    return ms;
+  }
+  function mins(t){
+    var ms = parseTs(t);
+    if(isNaN(ms)) return 0;
+    return Math.max(0, Math.floor((new Date().getTime() - ms) / 60000));
+  }
+  function find(arr, fn){ for(var i = 0; i < arr.length; i++) if(fn(arr[i])) return arr[i]; return null; }
+  function filter(arr, fn){ var o = []; for(var i = 0; i < arr.length; i++) if(fn(arr[i])) o.push(arr[i]); return o; }
+
+  function get(path, cb){
+    var x = new XMLHttpRequest();
+    x.open('GET', URL_BASE + '/rest/v1/' + path, true);
+    x.setRequestHeader('apikey', KEY);
+    x.setRequestHeader('Authorization', 'Bearer ' + KEY);
+    x.setRequestHeader('Accept', 'application/json');
+    x.timeout = 15000;
+    x.onreadystatechange = function(){
+      if(x.readyState !== 4) return;
+      if(x.status >= 200 && x.status < 300){
+        try { cb(null, JSON.parse(x.responseText)); } catch(e){ cb('Bad reply from the database'); }
+      } else {
+        cb(x.status ? 'Database error ' + x.status : 'No connection');
+      }
+    };
+    x.ontimeout = function(){ cb('Timed out'); };
+    try { x.send(); } catch(e){ cb('No connection'); }
+  }
+
+  function load(done){
+    var out = {}, left = 3, failed = null;
+    function part(name){
+      return function(err, data){
+        if(err) failed = failed || err; else out[name] = data;
+        left--;
+        if(left === 0){
+          if(failed) return done(failed);
+          out.settings = (out.settings && out.settings[0]) || {};
+          done(null, out);
+        }
+      };
+    }
+    get('settings?select=*&id=eq.1', part('settings'));
+    get('classes?select=*&order=sort.asc', part('classes'));
+    get('students?select=*&order=position.asc', part('students'));
+  }
+
+  function className(id){
+    var c = find(S.classes, function(c){ return c.id === id; });
+    return (c && c.name) || id || '';
+  }
+  function lineFor(cls){
+    var st = filter(S.students, function(x){ return x.class_id === cls; });
+    st.sort(function(a, b){ return a.position - b.position; });
+    return {
+      line: filter(st, function(x){ return x.status !== 'absent' && !(x.status === 'busy' && x.current_kind === 'walkin'); }),
+      floor: filter(st, function(x){ return x.status === 'busy' && x.current_kind === 'walkin'; })
+    };
+  }
+  function nextUp(line){ return find(line, function(x){ return x.status === 'available' && x.request_waiting === 0; }); }
+  function timerChip(x, T){
+    var m = mins(x.status_since), over = m >= T;
+    return '<span class="chip' + (over ? ' bad' : '') + '">' + m + ' min' + (over ? ' · check on them' : '') + '</span>';
+  }
+  function studentUrl(){
+    var base = location.href.split('?')[0].split('#')[0].replace(/tv\.html$/, '');
+    return base + '?view=student&code=' + encodeURIComponent(S.settings.scan_code || '');
+  }
+  function qrHtml(text){
+    try {
+      if(typeof qrcode === 'function'){
+        var q = qrcode(0, 'M'); q.addData(text); q.make();
+        return q.createImgTag(8, 2);
+      }
+    } catch(e){}
+    return '<div class="url">' + esc(text) + '</div>';
+  }
+
+  function board(){
+    var cls = S.settings.active_class;
+    var c = find(S.classes, function(k){ return k.id === cls; }) || {walkins_waiting: 0};
+    var T = S.settings.timer_minutes || 45;
+    var lf = lineFor(cls), line = lf.line, floor = lf.floor, nx = nextUp(line);
+    var i, x, rows = '', fl = '';
+
+    for(i = 0; i < line.length; i++){
+      x = line[i];
+      var chips = '';
+      if(x.request_waiting > 0) chips += '<span class="chip req">' + x.request_waiting + ' waiting</span>';
+      if(x.status === 'busy') chips += '<span class="chip busy">With request client</span>' + timerChip(x, T);
+      if(x.status === 'break') chips += '<span class="chip">On break</span>';
+      rows += '<div class="row' + (i === line.length - 1 ? ' last' : '') + '"><span class="num">' + (i + 1) + '.</span>' + esc(x.name) + chips + '</div>';
+    }
+    for(i = 0; i < floor.length; i++){
+      x = floor[i];
+      fl += '<div class="row sm' + (i === floor.length - 1 ? ' last' : '') + '">' + esc(x.name) + timerChip(x, T) +
+        (x.request_waiting > 0 ? '<span class="chip req">' + x.request_waiting + ' waiting</span>' : '') + '</div>';
+    }
+
+    return '<div class="wrap">' +
+      '<div class="top"><h1>' + esc(className(cls)) + ' · clinic rotation</h1><div class="clock">' + fmtTime(new Date()) + '</div></div>' +
+      '<table class="layout"><tr><td class="left">' +
+        '<div class="next"><div class="side"><div class="l">Next walk-in</div><div class="n">' + (nx ? esc(nx.name) : '<span style="font-size:28px">Next free student</span>') + '</div></div>' +
+        '<div class="side r"><div class="l">Walk-ins waiting</div><div class="n">' + (c.walkins_waiting || 0) + '</div></div></div>' +
+        '<div class="card">' + (rows || '<div class="muted">No students on the line.</div>') + '</div>' +
+      '</td><td>' +
+        (fl ? '<div class="card"><h2>With walk-in clients</h2>' + fl + '</div>' : '') +
+        '<div class="qr">' + qrHtml(studentUrl()) + '<div class="t1">Finished early?</div><div class="t2">Scan to check yourself out</div></div>' +
+      '</td></tr></table>' +
+      statusLine() +
+    '</div>';
+  }
+
+  function statusLine(){
+    var stale = !lastOk || (new Date().getTime() - lastOk.getTime()) > (POLL_SECONDS * 3 * 1000);
+    if(lastErr && stale) return '<div class="status warn"><span class="dot"></span>Reconnecting… last updated ' + (lastOk ? fmtTime(lastOk, true) : 'never') + '</div>';
+    return '<div class="status"><span class="dot"></span>Updated ' + (lastOk ? fmtTime(lastOk, true) : '') + '</div>';
+  }
+
+  function render(){
+    var app = document.getElementById('app'), h;
+    if(!URL_BASE || !KEY || KEY.indexOf('PASTE') === 0){
+      h = '<div class="msg">Clinic Rotation TV can\'t find its settings.<div class="small">Make sure config.js is uploaded next to tv.html.</div></div>';
+    } else if(!S){
+      h = '<div class="msg">' + (lastErr ? 'Connecting to Clinic Rotation…' : 'Loading…') +
+        (lastErr ? '<div class="small">' + esc(lastErr) + '. Trying again every few seconds.</div>' : '') + '</div>';
+    } else {
+      h = board();
+    }
+    app.innerHTML = h;
+  }
+
+  function tick(){
+    if(!URL_BASE || !KEY){ render(); return; }
+    load(function(err, data){
+      if(err){ lastErr = err; }
+      else { S = data; lastOk = new Date(); lastErr = null; }
+      render();
+      maybeReload();
+      setTimeout(tick, POLL_SECONDS * 1000);
+    });
+  }
+
+  /* Reload the page every few hours, but only while the connection is working */
+  function maybeReload(){
+    var age = new Date().getTime() - pageStart;
+    if(age > RELOAD_HOURS * 3600000 && lastOk && !lastErr) location.reload();
+  }
+
+  tick();
+})();
+</script>
+</body>
+</html>
